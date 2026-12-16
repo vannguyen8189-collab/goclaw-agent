@@ -43,8 +43,12 @@ jobs:
           git reset --hard origin/main
           gunzip -c /tmp/goclaw-image.tar.gz | docker load
           rm -f /tmp/goclaw-image.tar.gz
-          docker compose -f docker-compose.yml -f docker-compose.postgres.yml -f docker-compose.vps.yml up -d
           docker image prune -f
+          if [ ! -f /opt/goclaw/.env ]; then
+            echo "Image loaded! Skipping container start until .env is configured."
+            exit 0
+          fi
+          docker compose -f docker-compose.yml -f docker-compose.postgres.yml -f docker-compose.vps.yml up -d
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18790/health | grep -q '"status":"ok"'; then
               echo "Health check passed!"
