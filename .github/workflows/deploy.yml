@@ -1,0 +1,58 @@
+name: Build and Deploy GoClaw to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image with embedded Web UI
+        run: |
+          docker build \
+            --build-arg ENABLE_EMBEDUI=true \
+            --build-arg ENABLE_PYTHON=true \
+            --build-arg VERSION=${GITHUB_SHA::7} \
+            -t goclaw-agent:latest .
+          docker save goclaw-agent:latest | gzip > /tmp/goclaw-image.tar.gz
+          ls -lh /tmp/goclaw-image.tar.gz
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "${{ secrets.VPS_PORT }}" -H "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Upload image to VPS
+        run: |
+          scp -P "${{ secrets.VPS_PORT }}" -i ~/.ssh/deploy_key \
+            /tmp/goclaw-image.tar.gz "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/tmp/goclaw-image.tar.gz"
+
+      - name: Deploy and verify health on VPS
+        run: |
+          ssh -p "${{ secrets.VPS_PORT }}" -i ~/.ssh/deploy_key "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" 'bash -s' <<'EOF'
+          set -euo pipefail
+          cd /opt/goclaw
+          git fetch origin main
+          git reset --hard origin/main
+          gunzip -c /tmp/goclaw-image.tar.gz | docker load
+          rm -f /tmp/goclaw-image.tar.gz
+          docker compose -f docker-compose.yml -f docker-compose.postgres.yml -f docker-compose.vps.yml up -d
+          docker image prune -f
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18790/health | grep -q '"status":"ok"'; then
+              echo "Health check passed!"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Health check failed after 60s"
+          docker compose -f docker-compose.yml -f docker-compose.postgres.yml -f docker-compose.vps.yml logs --tail=50 goclaw
+          exit 1
+          EOF
