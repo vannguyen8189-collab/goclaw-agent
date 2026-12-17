@@ -18,6 +18,7 @@ DEFAULT_API_URL = (
 )
 SMEF_API_URL = os.environ.get("SMEF_API_URL", DEFAULT_API_URL)
 HTTP_TIMEOUT = int(os.environ.get("SMEF_HTTP_TIMEOUT", "25"))
+STATE_FILE = os.environ.get("SMEF_STATE_FILE", "/app/data/smef-mcp/notified_state.json")
 
 PRODUCTS = [
     {
@@ -261,6 +262,85 @@ def tool_list_products_and_pricing(_args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _load_state() -> Optional[Dict[str, List[str]]]:
+    if not os.path.exists(STATE_FILE):
+        return None
+    with open(STATE_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return {
+        "notified_order_ids": [str(x) for x in data.get("notified_order_ids", [])],
+        "notified_customer_ids": [str(x) for x in data.get("notified_customer_ids", [])],
+    }
+
+
+def _save_state(state: Dict[str, List[str]]) -> None:
+    parent = os.path.dirname(STATE_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{STATE_FILE}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, STATE_FILE)
+
+
+def tool_check_new_signals(args: Dict[str, Any]) -> Dict[str, Any]:
+    mark_notified = bool(args.get("mark_notified", True))
+
+    db = http_get_json(SMEF_API_URL)
+    if not db.get("success"):
+        raise RuntimeError(f"Website API returned failure: {db}")
+
+    orders: List[Dict[str, Any]] = db.get("orders") or []
+    customers: List[Dict[str, Any]] = db.get("customers") or []
+
+    state = _load_state()
+    if state is None:
+        # Seed baseline with existing records so old historical rows are never re-notified.
+        baseline = {
+            "notified_order_ids": [str(o.get("id")) for o in orders if o.get("id") is not None],
+            "notified_customer_ids": [str(c.get("id")) for c in customers if c.get("id") is not None],
+        }
+        _save_state(baseline)
+        return {
+            "has_new": False,
+            "initialized_baseline": True,
+            "new_orders": [],
+            "new_customers": [],
+            "summary": {
+                "total_orders": len(orders),
+                "total_customers": len(customers),
+            },
+        }
+
+    seen_orders = set(state["notified_order_ids"])
+    seen_customers = set(state["notified_customer_ids"])
+
+    new_orders = [o for o in orders if o.get("id") is not None and str(o.get("id")) not in seen_orders]
+    new_customers = [c for c in customers if c.get("id") is not None and str(c.get("id")) not in seen_customers]
+
+    if mark_notified and (new_orders or new_customers):
+        for o in new_orders:
+            seen_orders.add(str(o.get("id")))
+        for c in new_customers:
+            seen_customers.add(str(c.get("id")))
+        _save_state({
+            "notified_order_ids": sorted(seen_orders),
+            "notified_customer_ids": sorted(seen_customers),
+        })
+
+    return {
+        "has_new": bool(new_orders or new_customers),
+        "new_orders": new_orders,
+        "new_customers": new_customers,
+        "summary": {
+            "total_orders": len(orders),
+            "total_customers": len(customers),
+            "new_order_count": len(new_orders),
+            "new_customer_count": len(new_customers),
+        },
+    }
+
+
 TOOLS = [
     {
         "name": "list_orders",
@@ -354,6 +434,19 @@ TOOLS = [
             "properties": {},
         },
     },
+    {
+        "name": "check_new_signals",
+        "description": "Kiểm tra xem có đơn hàng mới (orders) hoặc khách hàng/lead mới điền form (customers) trên website SMEF kể từ lần kiểm tra trước không. Tự động đánh dấu đã thông báo để không báo trùng.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mark_notified": {
+                    "type": "boolean",
+                    "description": "Đặt true (mặc định) để tự động đánh dấu các đơn/khách mới là đã thông báo.",
+                },
+            },
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -363,6 +456,7 @@ TOOL_HANDLERS = {
     "create_order": tool_create_order,
     "delete_order": tool_delete_order,
     "list_products_and_pricing": tool_list_products_and_pricing,
+    "check_new_signals": tool_check_new_signals,
 }
 
 
